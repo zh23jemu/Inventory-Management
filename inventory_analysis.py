@@ -113,15 +113,18 @@ def prepare_network_frames(data: dict[str, pd.DataFrame]) -> tuple[pd.DataFrame,
     return customer, orders
 
 
-def demand_summary(orders: pd.DataFrame) -> pd.DataFrame:
+def demand_summary(orders: pd.DataFrame, product_info: pd.DataFrame) -> pd.DataFrame:
     daily_sku = orders.groupby(["SKU Code", "Order Date"], as_index=False)["Quantity (units)"].sum()
     summary = (
         daily_sku.groupby("SKU Code")["Quantity (units)"]
         .agg(daily_mean="mean", daily_std="std", annual_demand="sum")
         .reset_index()
     )
+    summary = summary.merge(product_info[["SKU Code", "Demand Class"]], on="SKU Code", how="left")
     summary["demand_share"] = summary["annual_demand"] / summary["annual_demand"].sum()
-    summary["abc_check"] = summary["demand_share"].apply(lambda x: "A-Core Demand" if x >= 0.10 else "B/C Long Tail")
+    summary["abc_check"] = summary["Demand Class"].apply(
+        lambda x: "A-class (2 SKUs, fixed by case)" if x == "A-class" else "B/C-class (7 SKUs, fixed by case)"
+    )
     return summary.sort_values("annual_demand", ascending=False)
 
 
@@ -230,26 +233,61 @@ def save_outputs(
     plt.figure(figsize=(10, 6))
     demand_plot = demand.sort_values("annual_demand", ascending=False)
     sns.barplot(data=demand_plot, x="annual_demand", y="SKU Code", hue="abc_check", dodge=False)
-    plt.title("FY2025 SKU Annual Demand")
+    plt.title("FY2025 SKU Annual Demand by Fixed ABC Class")
     plt.xlabel("Annual demand (units)")
     plt.ylabel("SKU")
+    plt.legend(title="ABC class definition")
     plt.tight_layout()
     plt.savefig(OUTPUT_DIR / "demand_by_sku.png", dpi=200)
     plt.close()
 
-    plt.figure(figsize=(8, 5))
-    compare_long = scenario_compare.melt(
-        id_vars="scenario",
-        value_vars=["inventory_value_rmb", "holding_cost_rmb", "safety_stock_units"],
-        var_name="metric",
-        value_name="value",
-    )
-    sns.barplot(data=compare_long, x="metric", y="value", hue="scenario")
-    plt.title("Baseline vs FY2026 Comparison")
+    fig, axes = plt.subplots(1, 3, figsize=(13, 5.2))
+    fig.suptitle("Baseline vs FY2026 Comparison", fontsize=16, y=0.98)
+
+    chart_specs = [
+        ("inventory_value_rmb", "Inventory Value", 1_000_000, "RMB mn"),
+        ("holding_cost_rmb", "Holding Cost", 1_000_000, "RMB mn"),
+        ("safety_stock_units", "Safety Stock", 1, "units"),
+    ]
+    palette = {"FY2025 Baseline": "#4c72b0", "FY2026 Redesigned": "#dd8452"}
+
+    for ax, (metric, title, scale, y_label) in zip(axes, chart_specs):
+        plot_df = scenario_compare[["scenario", metric]].copy()
+        plot_df["plot_value"] = plot_df[metric] / scale
+        sns.barplot(data=plot_df, x="scenario", y="plot_value", hue="scenario", palette=palette, dodge=False, ax=ax)
+        ax.set_title(title)
+        ax.set_xlabel("")
+        ax.set_ylabel(y_label)
+        ax.tick_params(axis="x", rotation=12)
+        if ax.get_legend() is not None:
+            ax.get_legend().remove()
+
+        y_max = plot_df["plot_value"].max()
+        for idx, row in plot_df.reset_index(drop=True).iterrows():
+            label = f"{int(round(row[metric])):,}" if metric == "safety_stock_units" else f"{row[metric] / 1_000_000:.1f}"
+            ax.text(
+                idx,
+                row["plot_value"] + y_max * 0.03,
+                label,
+                ha="center",
+                va="bottom",
+                fontsize=10,
+                fontweight="bold",
+            )
+
+    handles = [plt.Rectangle((0, 0), 1, 1, color=palette[name]) for name in palette]
+    fig.legend(handles, list(palette.keys()), loc="upper center", ncol=2, frameon=False, bbox_to_anchor=(0.5, 0.93))
+    fig.tight_layout(rect=[0, 0, 1, 0.88])
+    fig.savefig(OUTPUT_DIR / "baseline_vs_fy2026.png", dpi=200)
+    plt.close(fig)
+
+    plt.figure(figsize=(6, 5))
+    sns.barplot(data=scenario_compare, x="scenario", y="safety_stock_units", hue="scenario", legend=False)
+    plt.title("Safety Stock Comparison")
     plt.xlabel("")
-    plt.ylabel("Value")
+    plt.ylabel("Safety stock (units)")
     plt.tight_layout()
-    plt.savefig(OUTPUT_DIR / "baseline_vs_fy2026.png", dpi=200)
+    plt.savefig(OUTPUT_DIR / "safety_stock_comparison.png", dpi=200)
     plt.close()
 
 
@@ -284,7 +322,7 @@ def main() -> None:
     customer, orders = prepare_network_frames(data)
     holding_rate_map = get_holding_rate_map(data["warehouse"])
 
-    demand = demand_summary(orders)
+    demand = demand_summary(orders, data["product"])
     seasonality = monthly_seasonality(orders)
     deployment = build_deployment_plan(customer, orders)
 
